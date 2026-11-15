@@ -850,6 +850,8 @@ def worker():
         try:
             ok = run_job(j)
             with jobs_lock:
+                if not ok and jobs.get(j["id"]) is j and j["id"] not in cancelled:
+                    j["status"] = "Queued"
                 if ok:
                     j["status"], j["completed"], j["done"] = "Completed", time.time(), j["size"]
                     print("done", j["name"], flush=True)
@@ -875,6 +877,7 @@ def add_job(ident, filename, size, nzb_name, category):
     with jobs_lock:
         if jid in jobs and jobs[jid]["status"] in ("Queued", "Downloading"):
             return jid
+        cancelled.discard(jid)  # stale cancel flag from an earlier delete would abort the re-added job
         jobs[jid] = {
             "id": jid, "ident": ident, "filename": filename, "name": safe(nzb_name), "category": category or "default",
             "size": size, "done": 0, "speed": 0, "status": "Queued", "added": time.time(), "retries": 0,
