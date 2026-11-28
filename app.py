@@ -554,7 +554,8 @@ def tv_meta(tvdbid):
         d = r.json()
         alts = [a.get("title") if isinstance(a, dict) else a for a in d.get("alternativeTitles") or []]
         meta = {"title": d["title"], "alts": [a for a in alts if a][:6], "tvdbid": str(tvdbid), "cs_sk": tmdb_tv_titles(d.get("tmdbId")),
-                "episodes": {(e["seasonNumber"], e["episodeNumber"]) for e in d.get("episodes", [])}}
+                "episodes": {(e["seasonNumber"], e["episodeNumber"]) for e in d.get("episodes", [])},
+                "runtime": int(d.get("runtime") or 0)}
     except (requests.RequestException, ValueError, KeyError) as e:
         print("tv metadata error", tvdbid, e, flush=True)
         return hit[1] if hit else None
@@ -705,6 +706,15 @@ def newznab():
             if dropped:
                 print(f"dropped {len(dropped)} by length (runtime {runtime // 60} min): {dropped[:5]}", flush=True)
             found = [f for f in found if length_ok(f)]
+        elif tvmeta and tvmeta.get("runtime"):
+            # trailers and samples posted as "S04E01 ... 1080p" (Jack Ryan: 5 min files for 50 min episodes) would be
+            # grabbed and then rejected by Sonarr as Sample, sitting in the queue forever. Only a lower bound: double
+            # episodes and extended cuts run long.
+            short = max(tvmeta["runtime"] * 60 * 0.5, 600)
+            dropped = [f["name"] for f in found if 0 < (infos.get(f["ident"]) or {}).get("len", 0) < short]
+            if dropped:
+                print(f"dropped {len(dropped)} too short episodes (runtime {tvmeta['runtime']} min): {dropped[:5]}", flush=True)
+                found = [f for f in found if f["name"] not in dropped]
     seen_added = False
     for f in found:
         title = release_title(f["name"], f["size"], None if is_tv else year)
