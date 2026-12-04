@@ -254,19 +254,27 @@ def ws_file_link(ident):
 _search_cache = {}
 
 
-def ws_search(query, limit=100):
-    hit = _search_cache.get(query)
+def ws_search(query, limit=100, pages=1):
+    """Webshare caps a search at 100 files; `pages` > 1 walks further with offset (a long series has thousands of
+    files under its title and the CZ episodes of later seasons sit well past the first 100)."""
+    key = (query, pages)
+    hit = _search_cache.get(key)
     if hit and time.time() - hit[0] < 1800:
         return hit[1]
-    out = _ws_search(query, limit)
-    _search_cache[query] = (time.time(), out)
+    out = []
+    for page in range(pages):
+        batch = _ws_search(query, limit, page * limit)
+        out += batch
+        if len(batch) < limit:
+            break
+    _search_cache[key] = (time.time(), out)
     if len(_search_cache) > 500:
         _search_cache.clear()
     return out
 
 
-def _ws_search(query, limit=100):
-    xml = ws_post("search", what=query, category="video", limit=limit, offset=0, sort="")
+def _ws_search(query, limit=100, offset=0):
+    xml = ws_post("search", what=query, category="video", limit=limit, offset=offset, sort="")
     out = []
     for block in re.findall(r"<file>(.*?)</file>", xml, re.S):
         f = {k: xml_field(block, k) for k in ("ident", "name", "type", "size", "positive_votes", "negative_votes", "password")}
@@ -367,6 +375,7 @@ def usable(f):
 
 
 MIN_SCORE = int(os.environ.get("MIN_SCORE", "55"))
+TV_PAGES = int(os.environ.get("TV_PAGES", "10"))  # 100-file pages per title query in a TV search
 BAD_TAGS = {"cam", "hdcam", "ts", "hdts", "telesync", "tc", "telecine", "scr", "screener", "workprint", "sample", "trailer", "teaser", "ukazka"}
 NOISE = {
     "cz", "czech", "sk", "slovak", "dabing", "dab", "titulky", "tit", "eng", "en", "multi", "film", "movie", "top", "kvalita",
@@ -418,7 +427,7 @@ def score(f, q, tv=False):
     return max(0, min(100, round(s)))
 
 
-def find_releases(q, season=None, ep=None, titles=None, year=None, tv=False, limit=30):
+def find_releases(q, season=None, ep=None, titles=None, year=None, tv=False, limit=30, pages=1):
     """Search Webshare for one or more titles of the same work and score every hit against its best-matching title."""
     if titles is None:
         ym = YEAR_RE.search(q)
@@ -433,7 +442,7 @@ def find_releases(q, season=None, ep=None, titles=None, year=None, tv=False, lim
     with ThreadPoolExecutor(max_workers=6) as pool:
         def run(query):
             try:
-                return ws_search(query)
+                return ws_search(query, pages=pages)
             except requests.RequestException as e:
                 print("search error", query, e, flush=True)
                 return []
@@ -661,7 +670,7 @@ def newznab():
     items = []
     if tvmeta:
         found = []
-        for f in find_releases(q, titles=list(dict.fromkeys([tvmeta["title"]] + tvmeta["cs_sk"] + aliases("tv", tvmeta["tvdbid"]))), tv=True, limit=300):
+        for f in find_releases(q, titles=list(dict.fromkeys([tvmeta["title"]] + tvmeta["cs_sk"] + aliases("tv", tvmeta["tvdbid"]))), tv=True, limit=2000, pages=TV_PAGES):
             se = guess_episode(f["name"], tvmeta)
             if not se or (want_s and se[0] != int(want_s)) or (want_e and se[1] != int(want_e)):
                 continue
