@@ -222,6 +222,24 @@ def load_unavailable():
         pass
 
 
+class BrokenFile(FileUnavailable):
+    """Downloaded file is zero-filled (broken upload on Webshare) - fail it and stop offering it."""
+
+
+def zero_filled(path, samples=9, block=65536):
+    """Count all-zero blocks sampled evenly across the file; broken uploads are zeros from some point on."""
+    size = os.path.getsize(path)
+    if size < block * samples * 4:
+        return False
+    zero = 0
+    with open(path, "rb") as fh:
+        for i in range(1, samples + 1):
+            fh.seek(min(size * i // (samples + 1), size - block))
+            if not fh.read(block).strip(b"\0"):
+                zero += 1
+    return zero >= 2
+
+
 def mark_unavailable(ident):
     with _unavailable_lock:
         _unavailable[ident] = time.time()
@@ -847,6 +865,9 @@ def run_job(j):
                     last_save = time.time()
     if j["size"] and done < j["size"] * 0.999:
         raise RuntimeError(f"incomplete download {done}/{j['size']}")
+    if zero_filled(part):
+        os.remove(part)
+        raise BrokenFile("downloaded file is zero-filled (broken on Webshare)")
     os.makedirs(final_dir, exist_ok=True)
     shutil.move(part, final_path)
     j["storage"] = final_dir
