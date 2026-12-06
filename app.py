@@ -240,6 +240,70 @@ def zero_filled(path, samples=9, block=65536):
     return zero >= 2
 
 
+def _vint(fh):
+    """Read an EBML variable-length integer; returns (value, all_ones)."""
+    b = fh.read(1)
+    if not b:
+        raise EOFError
+    first, mask, n = b[0], 0x80, 1
+    while n <= 8 and not first & mask:
+        mask >>= 1
+        n += 1
+    if n > 8:
+        raise ValueError("bad vint")
+    val = first & (mask - 1)
+    rest = fh.read(n - 1)
+    if len(rest) != n - 1:
+        raise EOFError
+    for c in rest:
+        val = (val << 8) | c
+    return val, val == (1 << (7 * n)) - 1
+
+
+def truncated(path):
+    """True when the container declares more data than the file holds (upload cut short on Webshare).
+    Walks only the top-level structure: RIFF chunks (AVI incl. OpenDML AVIX), the Matroska Segment, MP4 boxes."""
+    size = os.path.getsize(path)
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(12)
+            if head[:4] == b"RIFF":
+                pos = 0
+                while pos + 8 <= size:
+                    fh.seek(pos)
+                    hdr = fh.read(8)
+                    if hdr[:4] != b"RIFF":
+                        break  # junk after the last RIFF chunk is harmless
+                    pos += 8 + int.from_bytes(hdr[4:8], "little")
+                    pos += pos & 1
+                return pos > size + 1
+            if head[:4] == b"\x1a\x45\xdf\xa3":  # EBML -> Matroska/WebM
+                fh.seek(4)
+                n, _ = _vint(fh)
+                fh.seek(n, 1)
+                if fh.read(4) != b"\x18\x53\x80\x67":  # Segment
+                    return False
+                n, unknown = _vint(fh)
+                return not unknown and fh.tell() + n > size
+            if head[4:8] in (b"ftyp", b"styp"):  # MP4/MOV
+                pos = 0
+                while pos + 8 <= size:
+                    fh.seek(pos)
+                    hdr = fh.read(16)
+                    n = int.from_bytes(hdr[:4], "big")
+                    if n == 1:
+                        n = int.from_bytes(hdr[8:16], "big")
+                    elif n == 0:
+                        return False  # box runs to EOF
+                    if n < 8:
+                        return False  # garbage, don't guess
+                    pos += n
+                return pos > size
+    except (EOFError, ValueError, OSError):
+        return False
+    return False
+
+
 def mark_unavailable(ident):
     with _unavailable_lock:
         _unavailable[ident] = time.time()
@@ -868,6 +932,9 @@ def run_job(j):
     if zero_filled(part):
         os.remove(part)
         raise BrokenFile("downloaded file is zero-filled (broken on Webshare)")
+    if truncated(part):
+        os.remove(part)
+        raise BrokenFile("downloaded file is truncated (container declares more data than the file holds)")
     os.makedirs(final_dir, exist_ok=True)
     shutil.move(part, final_path)
     j["storage"] = final_dir
