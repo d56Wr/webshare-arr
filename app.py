@@ -593,6 +593,29 @@ def movie_meta(tmdbid=None, imdbid=None):
     return meta
 
 
+def not_released_yet(meta):
+    """Why a film cannot exist as a real home release yet, or None. Mirrors Radarr's "Released" availability: the digital or
+    physical release date, else 90 days after the cinema premiere. Radarr skips that check for searches started by hand or
+    over the API (MoviesSearch), and Webshare is full of look-alikes for upcoming films ("Pán prstenů 1.mkv" for The Hunt
+    for Gollum, camrips, the first Hunger Games for the prequel), which without a runtime cannot be told apart."""
+    now = datetime.now(timezone.utc)
+
+    def day(k):
+        v = meta.get(k)
+        try:
+            return datetime.fromisoformat(v.replace("Z", "+00:00")) if v else None
+        except ValueError:
+            return None
+    home = [d for d in (day("DigitalRelease"), day("PhysicalRelease")) if d]
+    if home:
+        return None if min(home) <= now else f"home release {min(home):%Y-%m-%d}"
+    cinema = day("InCinema")
+    if cinema:
+        return None if (now - cinema).days >= 90 else f"in cinemas {cinema:%Y-%m-%d}, no home release"
+    year = int(meta.get("Year") or 0)
+    return f"year {year}, no release dates" if year >= now.year else None
+
+
 def meta_titles(meta):
     """Main title first, then Czech/Slovak translations, original title and alternative titles; each also without the ': subtitle'."""
     cand = [meta.get("Title"), meta.get("OriginalTitle")]
@@ -759,6 +782,9 @@ def newznab():
             episode_of[f["ident"]] = se
             found.append(f)
         print(f"tv {tvmeta['title']!r} (cs/sk: {tvmeta['cs_sk']}) s={want_s} e={want_e}: {len(found)} releases with a certain episode", flush=True)
+    elif meta and not_released_yet(meta):
+        print(f"skip {meta.get('Title')!r} ({meta.get('Year')}): not released yet - {not_released_yet(meta)}", flush=True)
+        found = []
     elif meta:
         year = str(meta.get("Year") or year or "") or None
         found = find_releases(q, titles=meta_titles(meta) + aliases("movie", meta.get("TmdbId")), year=year)
