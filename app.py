@@ -458,7 +458,8 @@ def usable(f):
 
 MIN_SCORE = int(os.environ.get("MIN_SCORE", "55"))
 TV_PAGES = int(os.environ.get("TV_PAGES", "10"))  # 100-file pages per title query in a TV search
-BAD_TAGS = {"cam", "hdcam", "ts", "hdts", "telesync", "tc", "telecine", "scr", "screener", "workprint", "sample", "trailer", "teaser", "ukazka"}
+BAD_TAGS = {"cam", "hdcam", "camrip", "hdcamrip", "ts", "hdts", "tsrip", "telesync", "tc", "hdtc", "telecine", "scr", "screener",
+            "dvdscr", "kinorip", "workprint", "sample", "trailer", "teaser", "ukazka"}
 NOISE = {
     "cz", "czech", "sk", "slovak", "dabing", "dab", "titulky", "tit", "eng", "en", "multi", "film", "movie", "top", "kvalita",
     "hd", "uhd", "4k", "hdr", "hdr10", "dv", "web", "dl", "webdl", "webrip", "bluray", "blu", "ray", "brrip", "bdrip", "hdtv",
@@ -593,11 +594,15 @@ def movie_meta(tmdbid=None, imdbid=None):
     return meta
 
 
+CINEMA_GRACE_DAYS = int(os.environ.get("CINEMA_GRACE_DAYS", "30"))
+
+
 def not_released_yet(meta):
     """Why a film cannot exist as a real home release yet, or None. Mirrors Radarr's "Released" availability: the digital or
-    physical release date, else 90 days after the cinema premiere. Radarr skips that check for searches started by hand or
-    over the API (MoviesSearch), and Webshare is full of look-alikes for upcoming films ("Pán prstenů 1.mkv" for The Hunt
-    for Gollum, camrips, the first Hunger Games for the prequel), which without a runtime cannot be told apart."""
+    physical release date, else CINEMA_GRACE_DAYS after the cinema premiere (Radarr uses 90, but good WEB rips often
+    appear after ~30; camrips are dropped by BAD_TAGS and look-alikes by runtime). Radarr skips that check for searches
+    started by hand or over the API (MoviesSearch), and Webshare is full of look-alikes for upcoming films ("Pán prstenů
+    1.mkv" for The Hunt for Gollum, the first Hunger Games for the prequel), which without a runtime cannot be told apart."""
     now = datetime.now(timezone.utc)
 
     def day(k):
@@ -611,7 +616,7 @@ def not_released_yet(meta):
         return None if min(home) <= now else f"home release {min(home):%Y-%m-%d}"
     cinema = day("InCinema")
     if cinema:
-        return None if (now - cinema).days >= 90 else f"in cinemas {cinema:%Y-%m-%d}, no home release"
+        return None if (now - cinema).days >= CINEMA_GRACE_DAYS else f"in cinemas {cinema:%Y-%m-%d}, no home release"
     year = int(meta.get("Year") or 0)
     return f"year {year}, no release dates" if year >= now.year else None
 
