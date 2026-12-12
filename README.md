@@ -11,7 +11,7 @@ like any other release.
 ![Docker](https://img.shields.io/badge/docker-ready-2496ED?logo=docker&logoColor=white)
 ![Radarr](https://img.shields.io/badge/tested-Radarr%20v6.4-FFC230)
 ![Sonarr](https://img.shields.io/badge/tested-Sonarr%20v4.0-35C5F4)
-![Single file](https://img.shields.io/badge/app.py-~1k%20lines-555)
+![Single file](https://img.shields.io/badge/app.py-~1.5k%20lines-555)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 
 </div>
@@ -46,7 +46,8 @@ flowchart LR
 | 🏷️ **Releases that parse** | Each hit gets a clean title: *arr's own title, year/SxxEyy, real resolution, source, audio format, languages. Translated or junk-prefixed names import automatically. |
 | 📊 **Scores results 0-100** | Title coverage, year, extra words, container, sensible size, votes; cams, trailers and samples are dropped. |
 | 📺 **Careful with episodes** | Episode numbers are taken from `S01E02`/`1x02`, or guessed only when the show's episode list confirms it. |
-| ⬇️ **Real download client** | Resumable downloads, speed cap, Radarr/Sonarr see progress, queue and history like SABnzbd. |
+| ⬇️ **Real download client** | Resumable downloads, Radarr/Sonarr see progress, queue and history like SABnzbd. |
+| 🎛️ **Web UI + Home Assistant** | Pause/resume, speed limit, alternative limit with a weekly schedule (like qBittorrent), queue and history. Optional MQTT discovery puts all of it into Home Assistant. |
 | ♻️ **Self-cleaning queue** | A file worse than its name ("1080p" that is really 576p) is removed from the queue and blocklisted automatically, so the app grabs something else. Each file keeps a stable publish date, so the usenet blocklist really matches. |
 | 🛡️ **Polite to Webshare** | One global rate limiter, a 30 min search cache, a permanent file-info cache, and files Webshare refuses are hidden for a week (no re-grab loops). |
 | 👑 **VIP-aware** | While your account has VIP, Webshare is preferred over torrents. When VIP ends, torrents win again. Fully automatic. |
@@ -141,7 +142,7 @@ Audio custom formats (TrueHD, DTS-HD MA, DD+, Atmos, …) work too. The audio to
 | `PORT` | `9710` | HTTP port |
 | `DOWNLOAD_DIR` | `/downloads` | Finished files; partial ones live in `.incomplete/`. Must be the same path inside Radarr/Sonarr |
 | `DATA_DIR` | `/data` | Caches and state (see below) |
-| `MAX_MBPS` | `0` | Download speed cap in MB/s, `0` = unlimited |
+| `MAX_MBPS` | `0` | Initial speed limit in MB/s, `0` = unlimited. Used only until the limit is changed in the web UI / Home Assistant (then `settings.json` wins) |
 | `MIN_SCORE` | `55` | Minimum match score 0-100 |
 | `MIN_MB` / `MAX_GB` | `150` / `40` | File size window |
 | `WS_MIN_INTERVAL` | `0.25` | Seconds between Webshare API calls |
@@ -151,6 +152,10 @@ Audio custom formats (TrueHD, DTS-HD MA, DD+, Atmos, …) work too. The audio to
 | `RADARR_URL` / `RADARR_KEY` | - | Enables VIP-aware preference for Radarr |
 | `SONARR_URL` / `SONARR_KEY` | - | …and for Sonarr |
 | `VIP_CHECK_MINUTES` | `60` | How often the VIP status is checked |
+| `MQTT_HOST` | - | MQTT broker: enables Home Assistant entities (see below) |
+| `MQTT_PORT`, `MQTT_USER`, `MQTT_PASS` | `1883` | Broker port and login |
+| `MQTT_PREFIX` / `MQTT_DISCOVERY_PREFIX` | `webshare-arr` / `homeassistant` | Topic prefix and HA discovery prefix |
+| `PUBLIC_URL` | - | URL of the web UI, shown as the device link in Home Assistant |
 | `QUEUE_CHECK_MINUTES` | `10` | How often finished downloads that Radarr/Sonarr refuse as "not an upgrade" are removed and blocklisted |
 
 ### Files in `DATA_DIR`
@@ -160,6 +165,7 @@ Audio custom formats (TrueHD, DTS-HD MA, DD+, Atmos, …) work too. The audio to
 | `aliases.json` | Your extra titles (hand-edited, reloaded automatically) |
 | `fileinfo.json` | Measured audio/video info per Webshare file (cache, safe to delete) |
 | `unavailable.json` | Files Webshare refused recently (safe to delete) |
+| `settings.json` | Pause, speed limits and schedule set in the web UI / Home Assistant |
 
 ## 🧩 Extra titles
 
@@ -185,6 +191,41 @@ checks the account every hour and adjusts both apps:
 
 Manual changes to these two settings are overwritten on the next check. Remove the variables to opt out.
 
+## 🎛️ Web UI & Home Assistant
+
+Open `http://<host>:9710/` and sign in with `API_KEY`. The page shows speed, queue and history and lets you:
+
+- **pause / resume** all downloads (the running file stops and later resumes where it left off),
+- set the **speed limit** and an **alternative limit** (MB/s, `0` = unlimited), switch to the alternative one by hand,
+- **schedule** the alternative limit: from-to time and weekdays. A window like `22:00-06:00` runs past midnight and belongs
+  to the day it starts,
+- remove queued items, retry or remove failed ones.
+
+Radarr/Sonarr see the pause as a paused SABnzbd queue, and SABnzbd `mode=pause` / `mode=resume` work too.
+The same controls are a small JSON API (header `X-Api-Key` or `?apikey=`):
+
+| | |
+|---|---|
+| `GET /control/status` | Settings, current speed and limit, queue, last 30 history items |
+| `POST /control/settings` | Partial update, e.g. `{"paused": true}`, `{"limit": 5}`, `{"schedule": {"enabled": true, "from": "18:00", "to": "23:00", "days": ["mon","tue"]}}` |
+| `POST /control/job/<id>/delete` / `retry` | Remove an item / retry a failed one |
+
+### Home Assistant
+
+With `MQTT_HOST` set (the broker HA's MQTT integration uses), the service announces a **Webshare-arr** device via MQTT
+discovery. No YAML needed:
+
+| Entity | |
+|---|---|
+| `switch` | Pause, alternative limit, schedule on/off |
+| `number` | Speed limit, alternative limit (MB/s) |
+| `text` | Schedule from / to (`HH:MM`) |
+| `sensor` | Speed, current limit, queue length, GB left, file being downloaded |
+| `binary_sensor` | Alternative limit active, VIP |
+
+Use them in automations, e.g. pause Webshare while someone is gaming, or limit it while the TV streams.
+To show the web UI inside HA, add it as a *Webpage* dashboard (same network only, the page is plain HTTP).
+
 ## 🏷️ Versions & updates
 
 Releases follow [semver](https://semver.org) and are listed on the
@@ -204,8 +245,10 @@ to get notified. Image tags:
 | Path | |
 |---|---|
 | `GET /api?t=caps\|search\|movie\|tvsearch\|get` | Newznab |
-| `GET/POST /sabnzbd/api?mode=…` | SABnzbd (`version`, `get_config`, `queue`, `history`, `addfile`, `addurl`, `delete`) |
+| `GET/POST /sabnzbd/api?mode=…` | SABnzbd (`version`, `get_config`, `queue`, `history`, `addfile`, `addurl`, `delete`, `pause`, `resume`) |
 | `GET /health` | `{"ok", "version", "jobs", "vip"}` |
+| `GET /` | Web UI |
+| `/control/…` | Control API (see above) |
 
 ## ❓ FAQ
 

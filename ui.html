@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>webshare-arr</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --card: #fff; --fg: #1d2330; --muted: #6b7385; --line: #e3e6ec;
+    --accent: #2f6fde; --ok: #1f9d55; --warn: #c27c0e; --bad: #d64545; --bar: #e8edf7;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #14171d; --card: #1c2028; --fg: #e6e9ef; --muted: #8d95a7; --line: #2b313c; --bar: #263044; --accent: #5b8ff0; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--bg); color: var(--fg); }
+  main { max-width: 980px; margin: 0 auto; padding: 16px; }
+  header { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; }
+  header h1 { font-size: 18px; margin: 0; font-weight: 650; }
+  .pill { font-size: 12px; padding: 2px 8px; border-radius: 99px; background: var(--bar); color: var(--muted); }
+  .pill.ok { color: var(--ok); } .pill.warn { color: var(--warn); } .pill.bad { color: var(--bad); }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px; margin-bottom: 12px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px; }
+  .card h2 { font-size: 13px; margin: 0 0 10px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .04em; }
+  .big { font-size: 28px; font-weight: 650; font-variant-numeric: tabular-nums; }
+  .sub { color: var(--muted); font-size: 13px; }
+  button { font: inherit; border: 1px solid var(--line); background: var(--card); color: var(--fg); border-radius: 7px; padding: 6px 12px; cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.small { padding: 2px 8px; font-size: 12px; }
+  input[type=number], input[type=time], input[type=password] { font: inherit; padding: 5px 8px; border: 1px solid var(--line); border-radius: 7px; background: var(--bg); color: var(--fg); width: 110px; }
+  label.row { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 8px 0; }
+  .days { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 6px; }
+  .days label { border: 1px solid var(--line); border-radius: 6px; padding: 2px 7px; cursor: pointer; user-select: none; font-size: 12px; }
+  .days input { display: none; }
+  .days label.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .switch { position: relative; width: 38px; height: 22px; flex: none; }
+  .switch input { opacity: 0; width: 0; height: 0; }
+  .switch span { position: absolute; inset: 0; background: var(--line); border-radius: 99px; transition: .15s; cursor: pointer; }
+  .switch span::before { content: ""; position: absolute; width: 16px; height: 16px; left: 3px; top: 3px; background: #fff; border-radius: 50%; transition: .15s; }
+  .switch input:checked + span { background: var(--accent); }
+  .switch input:checked + span::before { transform: translateX(16px); }
+  table { width: 100%; border-collapse: collapse; }
+  td, th { padding: 7px 6px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: middle; }
+  th { font-size: 12px; color: var(--muted); font-weight: 600; }
+  td.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .name { word-break: break-word; }
+  .bar { height: 5px; background: var(--bar); border-radius: 99px; overflow: hidden; margin-top: 4px; }
+  .bar > div { height: 100%; background: var(--accent); }
+  .err { color: var(--bad); font-size: 12px; }
+  .empty { color: var(--muted); padding: 10px 0; }
+  #login { max-width: 360px; margin: 80px auto; }
+  #msg { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); background: var(--bad); color: #fff; padding: 8px 14px; border-radius: 8px; display: none; }
+</style>
+</head>
+<body>
+<div id="login" class="card" hidden>
+  <h2>webshare-arr</h2>
+  <p class="sub">Enter the API key (the same one Radarr and Sonarr use).</p>
+  <form onsubmit="login(event)">
+    <input id="key" type="password" style="width:100%" autocomplete="current-password" autofocus>
+    <p><button class="primary">Sign in</button></p>
+  </form>
+</div>
+
+<main id="app" hidden>
+  <header>
+    <h1>webshare-arr</h1>
+    <span id="state" class="pill"></span>
+    <span id="vip" class="pill"></span>
+    <span style="flex:1"></span>
+    <button id="pauseBtn" class="primary" onclick="send({paused: !S.paused})"></button>
+  </header>
+
+  <div class="grid">
+    <div class="card">
+      <h2>Speed</h2>
+      <div class="big" id="speed">–</div>
+      <div class="sub" id="limitInfo"></div>
+      <div class="sub" id="leftInfo"></div>
+    </div>
+
+    <div class="card">
+      <h2>Speed limits <span class="sub" style="text-transform:none">(MB/s, 0 = unlimited)</span></h2>
+      <label class="row">Normal limit <input id="limit" type="number" min="0" step="0.5" onchange="send({limit: +this.value})"></label>
+      <label class="row">Alternative limit <input id="alt_limit" type="number" min="0" step="0.1" onchange="send({alt_limit: +this.value})"></label>
+      <label class="row">Use alternative limit now
+        <span class="switch"><input id="alt" type="checkbox" onchange="send({alt: this.checked})"><span></span></span></label>
+    </div>
+
+    <div class="card">
+      <h2>Alternative limit schedule</h2>
+      <label class="row">Enabled
+        <span class="switch"><input id="sch_enabled" type="checkbox" onchange="send({schedule: {enabled: this.checked}})"><span></span></span></label>
+      <label class="row">From <input id="sch_from" type="time" onchange="send({schedule: {from: this.value}})"></label>
+      <label class="row">To <input id="sch_to" type="time" onchange="send({schedule: {to: this.value}})"></label>
+      <div class="days" id="days"></div>
+    </div>
+  </div>
+
+  <div class="card" style="margin-bottom:12px">
+    <h2>Queue</h2>
+    <div id="queue"></div>
+  </div>
+
+  <div class="card">
+    <h2>History</h2>
+    <div id="history"></div>
+  </div>
+</main>
+<div id="msg"></div>
+
+<script>
+const DAYS = [["mon","Mon"],["tue","Tue"],["wed","Wed"],["thu","Thu"],["fri","Fri"],["sat","Sat"],["sun","Sun"]];
+let KEY = new URLSearchParams(location.search).get("apikey") || localStorage.getItem("wsarr_key") || "";
+let S = null, editing = false;
+
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const gb = b => b >= 1073741824 ? (b / 1073741824).toFixed(2) + " GB" : (b / 1048576).toFixed(0) + " MB";
+const rate = b => (b / 1048576).toFixed(2) + " MB/s";
+const lim = v => v ? v + " MB/s" : "unlimited";
+function eta(sec) {
+  if (!isFinite(sec) || sec <= 0) return "";
+  const h = Math.floor(sec / 3600), m = Math.floor(sec % 3600 / 60);
+  return h ? `${h} h ${m} min` : `${m} min`;
+}
+function ago(ts) {
+  if (!ts) return "";
+  const d = new Date(ts * 1000);
+  return d.toLocaleString([], {day: "numeric", month: "numeric", hour: "2-digit", minute: "2-digit"});
+}
+function flash(t) { const m = $("msg"); m.textContent = t; m.style.display = "block"; setTimeout(() => m.style.display = "none", 4000); }
+
+async function api(path, body) {
+  const r = await fetch(path, {method: body ? "POST" : "GET", headers: {"X-Api-Key": KEY, "Content-Type": "application/json"},
+                               body: body ? JSON.stringify(body) : undefined});
+  if (r.status === 401) { localStorage.removeItem("wsarr_key"); showLogin(); throw new Error("unauthorized"); }
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error || r.statusText);
+  return j;
+}
+function showLogin() { $("app").hidden = true; $("login").hidden = false; }
+function login(e) { e.preventDefault(); KEY = $("key").value.trim(); localStorage.setItem("wsarr_key", KEY); refresh(); }
+
+async function send(patch) {
+  try { render(await api("control/settings", patch)); } catch (e) { flash(e.message); }
+}
+async function job(id, action) {
+  if (action === "delete" && !confirm("Remove this item?")) return;
+  try { render(await api(`control/job/${encodeURIComponent(id)}/${action}`, {})); } catch (e) { flash(e.message); }
+}
+
+function setVal(id, v) { const el = $(id); if (document.activeElement !== el) el.value = v; }
+
+function render(s) {
+  S = s;
+  $("login").hidden = true; $("app").hidden = false;
+  const st = $("state");
+  if (s.paused) { st.textContent = "Paused"; st.className = "pill warn"; }
+  else if (s.downloading) { st.textContent = "Downloading"; st.className = "pill ok"; }
+  else { st.textContent = "Idle"; st.className = "pill"; }
+  $("vip").textContent = s.vip ? "VIP" : s.vip === false ? "no VIP" : "VIP ?";
+  $("vip").className = "pill " + (s.vip ? "ok" : "bad");
+  $("pauseBtn").textContent = s.paused ? "▶ Resume" : "⏸ Pause";
+  $("speed").textContent = rate(s.speed);
+  $("limitInfo").textContent = "Limit: " + lim(s.current_limit) + (s.alt_active ? (s.alt ? " (alternative)" : " (alternative, scheduled)") : "");
+  $("leftInfo").textContent = s.queue.length ? `${s.queue.length} in queue, ${gb(s.left)} left` + (s.speed ? `, ~${eta(s.left / s.speed)}` : "") : "Queue empty";
+  setVal("limit", s.limit); setVal("alt_limit", s.alt_limit);
+  $("alt").checked = s.alt; $("sch_enabled").checked = s.schedule.enabled;
+  setVal("sch_from", s.schedule.from); setVal("sch_to", s.schedule.to);
+  $("days").innerHTML = DAYS.map(([k, n]) => {
+    const on = s.schedule.days.includes(k);
+    return `<label class="${on ? "on" : ""}"><input type="checkbox" ${on ? "checked" : ""} onchange="toggleDay('${k}')">${n}</label>`;
+  }).join("");
+
+  $("queue").innerHTML = s.queue.length ? `<table><tr><th>Name</th><th>Status</th><th class="num">Size</th><th class="num">Speed</th><th></th></tr>` +
+    s.queue.map(j => {
+      const pct = j.size ? Math.min(100, 100 * j.done / j.size) : 0;
+      const status = s.paused && j.status === "Queued" ? "Paused" : j.status;
+      return `<tr><td class="name">${esc(j.name)}<div class="bar"><div style="width:${pct.toFixed(1)}%"></div></div>
+        ${j.error ? `<div class="err">retry ${j.retries}: ${esc(j.error)}</div>` : ""}</td>
+        <td>${status}<div class="sub">${pct.toFixed(1)} %</div></td>
+        <td class="num">${gb(j.size)}</td>
+        <td class="num">${j.status === "Downloading" ? rate(j.speed) + `<div class="sub">${eta((j.size - j.done) / j.speed)}</div>` : ""}</td>
+        <td class="num"><button class="small" onclick="job('${esc(j.id)}','delete')">✕</button></td></tr>`;
+    }).join("") + "</table>" : `<div class="empty">Nothing queued.</div>`;
+
+  $("history").innerHTML = s.history.length ? `<table><tr><th>Name</th><th>Result</th><th class="num">Size</th><th class="num">Finished</th><th></th></tr>` +
+    s.history.map(j => `<tr><td class="name">${esc(j.name)}${j.status === "Failed" && j.error ? `<div class="err">${esc(j.error)}</div>` : ""}</td>
+      <td><span class="pill ${j.status === "Completed" ? "ok" : "bad"}">${j.status}</span></td>
+      <td class="num">${gb(j.size)}</td><td class="num">${ago(j.completed)}</td>
+      <td class="num">${j.status === "Failed" ? `<button class="small" onclick="job('${esc(j.id)}','retry')">↻</button> ` : ""}<button class="small" onclick="job('${esc(j.id)}','delete')">✕</button></td></tr>`).join("") +
+    "</table>" : `<div class="empty">No history.</div>`;
+}
+
+function toggleDay(k) {
+  const days = new Set(S.schedule.days);
+  days.has(k) ? days.delete(k) : days.add(k);
+  send({schedule: {days: [...days]}});
+}
+
+async function refresh() {
+  if (!KEY) return showLogin();
+  try { render(await api("control/status")); } catch (e) { if (e.message !== "unauthorized") console.warn(e); }
+}
+refresh();
+setInterval(() => { if (!document.hidden) refresh(); }, 2000);
+</script>
+</body>
+</html>

@@ -896,6 +896,107 @@ jobs_lock = threading.RLock()
 wake = threading.Event()
 cancelled = set()
 
+# Runtime controls (web UI, MQTT/Home Assistant, SABnzbd pause/resume), persisted in data/settings.json.
+# Like qBittorrent: a normal speed limit, an alternative one, and a weekly schedule that switches to the alternative.
+SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
+DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+settings = {
+    "paused": False,
+    "limit": MAX_MBPS,            # MB/s, 0 = unlimited
+    "alt_limit": 1.0,             # MB/s, 0 = unlimited
+    "alt": False,                 # alternative limit forced on
+    "schedule": {"enabled": False, "from": "08:00", "to": "23:00", "days": list(DAYS)},
+}
+settings_lock = threading.Lock()
+settings_listeners = []  # called after every change (MQTT publishes the new state)
+HHMM_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+
+
+def save_settings():
+    tmp = SETTINGS_FILE + ".tmp"
+    with open(tmp, "w") as fh:
+        json.dump(settings, fh, indent=1)
+    os.replace(tmp, SETTINGS_FILE)
+
+
+def load_settings():
+    try:
+        with open(SETTINGS_FILE) as fh:
+            update_settings(json.load(fh), persist=False)
+    except (OSError, ValueError):
+        pass
+
+
+def _mbps(v):
+    v = float(v)
+    if not 0 <= v <= 10000:
+        raise ValueError("speed must be 0-10000 MB/s")
+    return round(v, 2)
+
+
+def update_settings(new, persist=True):
+    """Validate and apply a partial settings dict. Raises ValueError on bad input, nothing is applied then."""
+    with settings_lock:
+        s = json.loads(json.dumps(settings))
+        for k in ("paused", "alt"):
+            if k in new:
+                s[k] = bool(new[k])
+        for k in ("limit", "alt_limit"):
+            if k in new:
+                s[k] = _mbps(new[k])
+        sch = new.get("schedule") or {}
+        if not isinstance(sch, dict):
+            raise ValueError("schedule must be an object")
+        if "enabled" in sch:
+            s["schedule"]["enabled"] = bool(sch["enabled"])
+        for k in ("from", "to"):
+            if k in sch:
+                if not HHMM_RE.match(str(sch[k])):
+                    raise ValueError(f"schedule.{k} must be HH:MM")
+                s["schedule"][k] = str(sch[k])
+        if "days" in sch:
+            days = [d for d in DAYS if d in set(sch["days"])]
+            s["schedule"]["days"] = days
+        settings.update(s)
+        if persist:
+            save_settings()
+    wake.set()
+    for fn in settings_listeners:
+        try:
+            fn()
+        except Exception as e:  # noqa: BLE001
+            print("settings listener failed:", e, flush=True)
+
+
+def schedule_active(now=None):
+    """True inside the scheduled window. A window like 22:00-06:00 runs past midnight and belongs to the day it starts."""
+    sch = settings["schedule"]
+    if not sch["enabled"] or not sch["days"]:
+        return False
+    now = now or datetime.now()
+    minutes = now.hour * 60 + now.minute
+    a = int(sch["from"][:2]) * 60 + int(sch["from"][3:])
+    b = int(sch["to"][:2]) * 60 + int(sch["to"][3:])
+    today, yesterday = DAYS[now.weekday()], DAYS[(now.weekday() - 1) % 7]
+    if a == b:
+        return today in sch["days"]
+    if a < b:
+        return a <= minutes < b and today in sch["days"]
+    return (minutes >= a and today in sch["days"]) or (minutes < b and yesterday in sch["days"])
+
+
+def alt_active():
+    return settings["alt"] or schedule_active()
+
+
+def current_limit():
+    return settings["alt_limit"] if alt_active() else settings["limit"]
+
+
+def current_speed():
+    with jobs_lock:
+        return sum(j.get("speed", 0) for j in jobs.values() if j["status"] == "Downloading")
+
 
 def save_state():
     with jobs_lock:
@@ -942,22 +1043,34 @@ def run_job(j):
         with jobs_lock:
             j["size"] = total or j["size"]
         mode = "ab" if have else "wb"
-        done, last_save, t0, base = have, time.time(), time.time(), have
+        done, last_save = have, time.time()
+        lim, t0, base = current_limit(), time.time(), have      # throttle window, restarts when the limit changes
+        st0, sbase = time.time(), have                           # speed window, restarts every 10 s
         with open(part, mode) as fh:
-            for chunk in r.iter_content(1 << 20):
+            for chunk in r.iter_content(256 << 10):
                 if j["id"] in cancelled:
                     return False
+                if settings["paused"]:
+                    j["speed"] = 0
+                    return False  # back to Queued, the .part resumes with a Range request later
                 fh.write(chunk)
                 done += len(chunk)
                 j["done"] = done
-                if MAX_MBPS:
-                    ahead = (done - base) / (MAX_MBPS * 1048576) - (time.time() - t0)
-                    if ahead > 0:
-                        time.sleep(ahead)
-                j["speed"] = (done - base) / max(time.time() - t0, 1)
-                if time.time() - last_save > 15:
+                while True:
+                    if current_limit() != lim:
+                        lim, t0, base = current_limit(), time.time(), done
+                    ahead = (done - base) / (lim * 1048576) - (time.time() - t0) if lim else 0
+                    if ahead <= 0 or settings["paused"] or j["id"] in cancelled:
+                        break
+                    time.sleep(min(ahead, 0.5))  # short naps so pause and limit changes apply quickly
+                now = time.time()
+                if now - st0 >= 2:
+                    j["speed"] = (done - sbase) / (now - st0)
+                    if now - st0 >= 10:
+                        st0, sbase = now, done
+                if now - last_save > 15:
                     save_state()
-                    last_save = time.time()
+                    last_save = now
     if j["size"] and done < j["size"] * 0.999:
         raise RuntimeError(f"incomplete download {done}/{j['size']}")
     if zero_filled(part):
@@ -974,6 +1087,10 @@ def run_job(j):
 
 def worker():
     while True:
+        if settings["paused"]:
+            wake.wait(10)
+            wake.clear()
+            continue
         with jobs_lock:
             queued = sorted((j for j in jobs.values() if j["status"] == "Queued"), key=lambda j: j["added"])
             j = queued[0] if queued else None
@@ -989,9 +1106,9 @@ def worker():
             ok = run_job(j)
             with jobs_lock:
                 if not ok and jobs.get(j["id"]) is j and j["id"] not in cancelled:
-                    j["status"] = "Queued"
+                    j["status"], j["speed"] = "Queued", 0
                 if ok:
-                    j["status"], j["completed"], j["done"] = "Completed", time.time(), j["size"]
+                    j["status"], j["completed"], j["done"], j["speed"] = "Completed", time.time(), j["size"], 0
                     print("done", j["name"], flush=True)
         except Exception as e:  # noqa: BLE001 - keep the worker alive whatever happens
             print("job failed", j["name"], e, flush=True)
@@ -1004,6 +1121,7 @@ def worker():
                     j["status"], j["completed"] = "Failed", time.time()
                 else:
                     j["status"] = "Queued"
+                j["speed"] = 0
             if not isinstance(e, FileUnavailable):
                 time.sleep(min(60, 5 * j["retries"]))
         cancelled.discard(j["id"])
@@ -1023,6 +1141,19 @@ def add_job(ident, filename, size, nzb_name, category):
     save_state()
     wake.set()
     return jid
+
+
+def delete_active(jid):
+    with jobs_lock:
+        if jid in jobs and jobs[jid]["status"] in ("Queued", "Downloading"):
+            cancelled.add(jid)
+            jobs.pop(jid)
+            try:
+                os.remove(os.path.join(INCOMPLETE, f"{jid}.part"))
+            except OSError:
+                pass
+            return True
+    return False
 
 
 # --------------------------------------------------------------------------- SABnzbd emulation
@@ -1106,23 +1237,26 @@ def sab():
         jid = add_job(ident, fname, int(size or 0), nzb_name or fname, request.values.get("cat"))
         return jsonify(status=True, nzo_ids=[jid])
 
+    if mode in ("pause", "resume"):
+        update_settings({"paused": mode == "pause"})
+        return jsonify(status=True)
+
     if mode == "queue":
+        if name in ("pause", "resume") and not request.values.get("value"):
+            update_settings({"paused": name == "pause"})
+            return jsonify(status=True)
         if name == "delete":
             for jid in request.values.get("value", "").split(","):
-                with jobs_lock:
-                    if jid in jobs and jobs[jid]["status"] in ("Queued", "Downloading"):
-                        cancelled.add(jid)
-                        jobs.pop(jid)
-                        try:
-                            os.remove(os.path.join(INCOMPLETE, f"{jid}.part"))
-                        except OSError:
-                            pass
+                delete_active(jid)
             save_state()
             return jsonify(status=True)
         with jobs_lock:
             active = sorted((j for j in jobs.values() if j["status"] in ("Queued", "Downloading")), key=lambda j: j["added"])
             slots = [queue_slot(i, j) for i, j in enumerate(active)]
-        return jsonify(queue={"status": "Downloading" if slots else "Idle", "paused": False, "slots": slots,
+        paused = settings["paused"]
+        return jsonify(queue={"status": "Paused" if paused else "Downloading" if slots else "Idle", "paused": paused,
+                              "speedlimit_abs": str(int(current_limit() * 1048576)), "kbpersec": f"{current_speed() / 1024:.2f}",
+                              "slots": slots,
                               "noofslots": len(slots), "noofslots_total": len(slots)})
 
     if mode == "history":
@@ -1229,6 +1363,202 @@ def queue_watcher():
         clean_rejected_imports()
 
 
+# --------------------------------------------------------------------------- control API + web UI
+
+UI_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ui.html")
+
+
+def control_key_ok():
+    return (request.headers.get("X-Api-Key") or request.values.get("apikey")) == API_KEY
+
+
+def job_view(j):
+    return {k: j.get(k) for k in ("id", "name", "category", "status", "size", "done", "speed", "added", "completed", "error", "retries")}
+
+
+def status():
+    with jobs_lock:
+        active = sorted((j for j in jobs.values() if j["status"] in ("Queued", "Downloading")),
+                        key=lambda j: (j["status"] != "Downloading", j["added"]))
+        done = sorted((j for j in jobs.values() if j["status"] in ("Completed", "Failed")),
+                      key=lambda j: j.get("completed", 0), reverse=True)
+        queue = [job_view(j) for j in active]
+        history = [job_view(j) for j in done[:30]]
+    return {
+        **json.loads(json.dumps(settings)),
+        "alt_active": alt_active(), "schedule_active": schedule_active(), "current_limit": current_limit(),
+        "speed": current_speed(), "left": sum(max(q["size"] - q["done"], 0) for q in queue),
+        "downloading": next((q["name"] for q in queue if q["status"] == "Downloading"), None),
+        "queue": queue, "history": history, "vip": vip_state["vip"], "version": os.environ.get("APP_VERSION", "dev"),
+    }
+
+
+@app.route("/")
+def ui():
+    try:
+        with open(UI_FILE, encoding="utf-8") as fh:
+            return Response(fh.read(), mimetype="text/html")
+    except OSError:
+        return Response("ui.html missing", status=500)
+
+
+@app.route("/control/status")
+def control_status():
+    if not control_key_ok():
+        return jsonify(error="bad api key"), 401
+    return jsonify(status())
+
+
+@app.route("/control/settings", methods=["POST"])
+def control_settings():
+    if not control_key_ok():
+        return jsonify(error="bad api key"), 401
+    try:
+        update_settings(request.get_json(force=True, silent=True) or {})
+    except (ValueError, TypeError) as e:
+        return jsonify(error=str(e)), 400
+    return jsonify(status())
+
+
+@app.route("/control/job/<jid>/<action>", methods=["POST"])
+def control_job(jid, action):
+    if not control_key_ok():
+        return jsonify(error="bad api key"), 401
+    if action == "delete":
+        if not delete_active(jid):
+            with jobs_lock:
+                jobs.pop(jid, None)  # history entry; files stay, Radarr/Sonarr own them
+    elif action == "retry":
+        with jobs_lock:
+            j = jobs.get(jid)
+            if not j or j["status"] != "Failed":
+                return jsonify(error="only failed jobs can be retried"), 400
+            j.update(status="Queued", retries=0, error="", done=0, added=time.time())
+        with _unavailable_lock:
+            _unavailable.pop(j["ident"], None)  # an explicit retry overrides the "Webshare refused it" memory
+        try:
+            os.remove(os.path.join(INCOMPLETE, f"{jid}.part"))
+        except OSError:
+            pass
+        wake.set()
+    else:
+        return jsonify(error="unknown action"), 400
+    save_state()
+    return jsonify(status())
+
+
+# --------------------------------------------------------------------------- MQTT -> Home Assistant (optional)
+
+MQTT_HOST = os.environ.get("MQTT_HOST", "")
+MQTT_PORT = int(os.environ.get("MQTT_PORT", "1883"))
+MQTT_PREFIX = os.environ.get("MQTT_PREFIX", "webshare-arr").strip("/")
+MQTT_DISCOVERY = os.environ.get("MQTT_DISCOVERY_PREFIX", "homeassistant").strip("/")
+
+
+def mqtt_start():
+    import paho.mqtt.client as mqtt
+
+    base, avail = MQTT_PREFIX, f"{MQTT_PREFIX}/availability"
+    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=f"{MQTT_PREFIX}-{os.getpid()}")
+    if os.environ.get("MQTT_USER"):
+        client.username_pw_set(os.environ["MQTT_USER"], os.environ.get("MQTT_PASS", ""))
+    client.will_set(avail, "offline", retain=True)
+    device = {"identifiers": [MQTT_PREFIX], "name": "Webshare-arr", "manufacturer": "webshare-arr",
+              "sw_version": os.environ.get("APP_VERSION", "dev"), "configuration_url": os.environ.get("PUBLIC_URL") or None}
+    device = {k: v for k, v in device.items() if v}
+    st = f"{base}/state"
+
+    def ent(component, key, name, **extra):
+        cfg = {"name": name, "unique_id": f"{MQTT_PREFIX}_{key}", "object_id": f"webshare_{key}", "device": device,
+               "availability_topic": avail, "state_topic": st, **extra}
+        if "command_topic" in extra or component in ("switch", "number", "text"):
+            cfg.setdefault("command_topic", f"{base}/set/{key}")
+        return f"{MQTT_DISCOVERY}/{component}/{MQTT_PREFIX}/{key}/config", cfg
+
+    onoff = {"payload_on": "ON", "payload_off": "OFF", "state_on": "ON", "state_off": "OFF"}
+    entities = [
+        ent("switch", "paused", "Pauza", icon="mdi:pause-circle", value_template="{{ 'ON' if value_json.paused else 'OFF' }}", **onoff),
+        ent("switch", "alt", "Alternativní limit", icon="mdi:speedometer-slow", value_template="{{ 'ON' if value_json.alt else 'OFF' }}", **onoff),
+        ent("switch", "schedule", "Plánovač limitu", icon="mdi:calendar-clock", value_template="{{ 'ON' if value_json.schedule.enabled else 'OFF' }}", **onoff),
+        ent("number", "limit", "Limit rychlosti", icon="mdi:speedometer", min=0, max=100, step=0.5, mode="box",
+            unit_of_measurement="MB/s", value_template="{{ value_json.limit }}"),
+        ent("number", "alt_limit", "Alternativní limit rychlosti", icon="mdi:speedometer-slow", min=0, max=100, step=0.1, mode="box",
+            unit_of_measurement="MB/s", value_template="{{ value_json.alt_limit }}"),
+        ent("text", "schedule_from", "Plánovač od", icon="mdi:clock-start", pattern="^([01][0-9]|2[0-3]):[0-5][0-9]$", min=5, max=5,
+            value_template="{{ value_json.schedule['from'] }}"),
+        ent("text", "schedule_to", "Plánovač do", icon="mdi:clock-end", pattern="^([01][0-9]|2[0-3]):[0-5][0-9]$", min=5, max=5,
+            value_template="{{ value_json.schedule.to }}"),
+        ent("sensor", "speed", "Rychlost", icon="mdi:download", unit_of_measurement="MB/s", device_class="data_rate",
+            state_class="measurement", suggested_display_precision=2, value_template="{{ (value_json.speed / 1048576) | round(2) }}"),
+        ent("sensor", "current_limit", "Aktuální limit", icon="mdi:speedometer", unit_of_measurement="MB/s", device_class="data_rate",
+            value_template="{{ value_json.current_limit }}"),
+        ent("sensor", "queue", "Fronta", icon="mdi:tray-full", unit_of_measurement="položek", state_class="measurement",
+            value_template="{{ value_json.queue }}"),
+        ent("sensor", "left", "Zbývá stáhnout", icon="mdi:download-outline", unit_of_measurement="GB", device_class="data_size",
+            suggested_display_precision=1, value_template="{{ (value_json.left / 1073741824) | round(2) }}"),
+        ent("sensor", "downloading", "Stahuje se", icon="mdi:file-download", value_template="{{ value_json.downloading or 'nic' }}"),
+        ent("binary_sensor", "alt_active", "Alternativní limit aktivní", icon="mdi:turtle", payload_on="ON", payload_off="OFF",
+            value_template="{{ 'ON' if value_json.alt_active else 'OFF' }}"),
+        ent("binary_sensor", "vip", "VIP", icon="mdi:crown", payload_on="ON", payload_off="OFF",
+            value_template="{{ 'ON' if value_json.vip else 'OFF' }}"),
+    ]
+
+    def payload():
+        s = status()
+        s["queue"], s["history"] = len(s["queue"]), None
+        return json.dumps(s)
+
+    last = {"payload": None, "t": 0}
+
+    def publish(force=False):
+        p = payload()
+        if force or p != last["payload"] or time.time() - last["t"] > 300:
+            client.publish(st, p, retain=True)
+            last.update(payload=p, t=time.time())
+
+    def on_connect(c, userdata, flags, rc, props=None):
+        if rc != 0:
+            print("mqtt connect failed:", rc, flush=True)
+            return
+        for topic, cfg in entities:
+            c.publish(topic, json.dumps(cfg), retain=True)
+        c.subscribe(f"{base}/set/#")
+        c.publish(avail, "online", retain=True)
+        publish(force=True)
+        print("mqtt connected", flush=True)
+
+    def on_message(c, userdata, msg):
+        key, val = msg.topic.rsplit("/", 1)[-1], msg.payload.decode("utf-8", "replace").strip()
+        try:
+            if key in ("paused", "alt"):
+                update_settings({key: val.upper() in ("ON", "1", "TRUE")})
+            elif key == "schedule":
+                update_settings({"schedule": {"enabled": val.upper() in ("ON", "1", "TRUE")}})
+            elif key in ("limit", "alt_limit"):
+                update_settings({key: val})
+            elif key in ("schedule_from", "schedule_to"):
+                update_settings({"schedule": {key.split("_")[1]: val}})
+        except (ValueError, TypeError) as e:
+            print(f"mqtt: bad value for {key}: {val!r} ({e})", flush=True)
+        publish(force=True)
+
+    client.on_connect, client.on_message = on_connect, on_message
+    settings_listeners.append(lambda: publish(force=True) if client.is_connected() else None)
+    client.connect_async(MQTT_HOST, MQTT_PORT, keepalive=60)
+    client.loop_start()
+
+    def ticker():
+        while True:
+            time.sleep(5)
+            if client.is_connected():
+                try:
+                    publish()
+                except Exception as e:  # noqa: BLE001
+                    print("mqtt publish failed:", e, flush=True)
+
+    threading.Thread(target=ticker, daemon=True).start()
+
+
 @app.route("/health")
 def health():
     return jsonify(ok=True, version=os.environ.get("APP_VERSION", "dev"), jobs=len(jobs), vip=vip_state["vip"])
@@ -1239,10 +1569,13 @@ if __name__ == "__main__":
     os.makedirs(DATA_DIR, exist_ok=True)
     os.makedirs(INCOMPLETE, exist_ok=True)
     load_state()
+    load_settings()
     load_unavailable()
     load_fileinfo()
     threading.Thread(target=worker, daemon=True).start()
     threading.Thread(target=vip_watcher, daemon=True).start()
     threading.Thread(target=queue_watcher, daemon=True).start()
+    if MQTT_HOST:
+        mqtt_start()
     from waitress import serve
     serve(app, host="0.0.0.0", port=PORT, threads=8)
