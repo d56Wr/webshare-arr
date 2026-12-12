@@ -56,10 +56,12 @@
 <body>
 <div id="login" class="card" hidden>
   <h2>webshare-arr</h2>
-  <p class="sub">Enter the API key (the same one Radarr and Sonarr use).</p>
+  <p class="sub">Enter webshare-arr's <code>API_KEY</code> (from its <code>.env</code>; the key Radarr/Sonarr use for the Webshare
+    indexer and download client, not Radarr's or Sonarr's own API key).</p>
   <form onsubmit="login(event)">
     <input id="key" type="password" style="width:100%" autocomplete="current-password" autofocus>
     <p><button class="primary">Sign in</button></p>
+    <p id="loginErr" class="err" hidden>Wrong API key.</p>
   </form>
 </div>
 
@@ -135,12 +137,12 @@ function flash(t) { const m = $("msg"); m.textContent = t; m.style.display = "bl
 async function api(path, body) {
   const r = await fetch(path, {method: body ? "POST" : "GET", headers: {"X-Api-Key": KEY, "Content-Type": "application/json"},
                                body: body ? JSON.stringify(body) : undefined});
-  if (r.status === 401) { localStorage.removeItem("wsarr_key"); showLogin(); throw new Error("unauthorized"); }
+  if (r.status === 401) { localStorage.removeItem("wsarr_key"); showLogin(!!KEY); throw new Error("unauthorized"); }
   const j = await r.json();
   if (!r.ok) throw new Error(j.error || r.statusText);
   return j;
 }
-function showLogin() { $("app").hidden = true; $("login").hidden = false; }
+function showLogin(bad) { $("app").hidden = true; $("login").hidden = false; $("loginErr").hidden = !bad; }
 function login(e) { e.preventDefault(); KEY = $("key").value.trim(); localStorage.setItem("wsarr_key", KEY); refresh(); }
 
 async function send(patch) {
@@ -201,7 +203,7 @@ function toggleDay(k) {
 }
 
 async function refresh() {
-  if (!KEY) return showLogin();
+  if (!KEY) return showLogin(false);
   try { render(await api("control/status")); } catch (e) { if (e.message !== "unauthorized") console.warn(e); }
 }
 refresh();
