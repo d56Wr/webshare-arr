@@ -155,6 +155,7 @@ Audio custom formats (TrueHD, DTS-HD MA, DD+, Atmos, …) work too. The audio to
 | `MQTT_HOST` | - | MQTT broker: enables Home Assistant entities (see below) |
 | `MQTT_PORT`, `MQTT_USER`, `MQTT_PASS` | `1883` | Broker port and login |
 | `MQTT_PREFIX` / `MQTT_DISCOVERY_PREFIX` | `webshare-arr` / `homeassistant` | Topic prefix and HA discovery prefix |
+| `UI_AUTH` | `true` | `false` opens the web UI and control API without the API key. Only for a port reachable from your LAN alone |
 | `PUBLIC_URL` | - | URL of the web UI, shown as the device link in Home Assistant |
 | `QUEUE_CHECK_MINUTES` | `10` | How often finished downloads that Radarr/Sonarr refuse as "not an upgrade" are removed and blocklisted |
 
@@ -193,7 +194,7 @@ Manual changes to these two settings are overwritten on the next check. Remove t
 
 ## 🎛️ Web UI & Home Assistant
 
-Open `http://<host>:9710/` and sign in with `API_KEY`. The page shows speed, queue and history and lets you:
+Open `http://<host>:9710/` and sign in with `API_KEY` (or set `UI_AUTH=false` on a LAN-only port). The page shows speed, queue and history and lets you:
 
 - **pause / resume** all downloads (the running file stops and later resumes where it left off),
 - set the **speed limit** and an **alternative limit** (MB/s, `0` = unlimited), switch to the alternative one by hand,
@@ -222,6 +223,7 @@ discovery. No YAML needed:
 | `text` | Schedule from / to (`HH:MM`) |
 | `sensor` | Speed, current limit, queue length, GB left, file being downloaded |
 | `binary_sensor` | Alternative limit active, VIP |
+| `sensor` (timestamp) | VIP valid until |
 
 Use them in automations, e.g. pause Webshare while someone is gaming, or limit it while the TV streams.
 To show the web UI inside HA, add it as a *Webpage* dashboard (same network only, the page is plain HTTP).

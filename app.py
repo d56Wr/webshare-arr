@@ -1285,14 +1285,24 @@ def sab():
 ARRS = [(n, os.environ.get(f"{n.upper()}_URL", "").rstrip("/"), os.environ.get(f"{n.upper()}_KEY", "")) for n in ("radarr", "sonarr")]
 VIP_CHECK_MINUTES = float(os.environ.get("VIP_CHECK_MINUTES", "60"))
 PRIORITY_VIP, PRIORITY_FREE = 25, 40
-vip_state = {"vip": None, "checked": 0}
+vip_state = {"vip": None, "checked": 0, "until": None}
 
 
 def vip_active():
     xml = ws_post("user_data", wst=ws_token())
     if xml_field(xml, "status") != "OK":
         xml = ws_post("user_data", wst=ws_token(force=True))
-    return xml_field(xml, "vip") == "1"
+    vip = xml_field(xml, "vip") == "1"
+    until = None
+    if vip and xml_field(xml, "vip_until"):
+        try:  # Webshare reports Prague local time
+            from zoneinfo import ZoneInfo
+            until = datetime.strptime(xml_field(xml, "vip_until"), "%Y-%m-%d %H:%M:%S").replace(
+                tzinfo=ZoneInfo("Europe/Prague")).isoformat()
+        except (ValueError, KeyError):
+            pass
+    vip_state["until"] = until
+    return vip
 
 
 def sync_arr_preference(vip):
@@ -1368,8 +1378,11 @@ def queue_watcher():
 UI_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ui.html")
 
 
+UI_AUTH = os.environ.get("UI_AUTH", "true").lower() not in ("0", "false", "no", "off")  # false: web UI/control API open to anyone who can reach the port
+
+
 def control_key_ok():
-    return (request.headers.get("X-Api-Key") or request.values.get("apikey")) == API_KEY
+    return not UI_AUTH or (request.headers.get("X-Api-Key") or request.values.get("apikey")) == API_KEY
 
 
 def job_view(j):
@@ -1389,7 +1402,7 @@ def status():
         "alt_active": alt_active(), "schedule_active": schedule_active(), "current_limit": current_limit(),
         "speed": current_speed(), "left": sum(max(q["size"] - q["done"], 0) for q in queue),
         "downloading": next((q["name"] for q in queue if q["status"] == "Downloading"), None),
-        "queue": queue, "history": history, "vip": vip_state["vip"], "version": os.environ.get("APP_VERSION", "dev"),
+        "queue": queue, "history": history, "vip": vip_state["vip"], "vip_until": vip_state["until"], "version": os.environ.get("APP_VERSION", "dev"),
     }
 
 
@@ -1499,6 +1512,8 @@ def mqtt_start():
         ent("sensor", "downloading", "Stahuje se", icon="mdi:file-download", value_template="{{ value_json.downloading or 'nic' }}"),
         ent("binary_sensor", "alt_active", "Alternativní limit aktivní", icon="mdi:turtle", payload_on="ON", payload_off="OFF",
             value_template="{{ 'ON' if value_json.alt_active else 'OFF' }}"),
+        ent("sensor", "vip_until", "VIP do", icon="mdi:crown-outline", device_class="timestamp",
+            value_template="{{ value_json.vip_until or None }}"),
         ent("binary_sensor", "vip", "VIP", icon="mdi:crown", payload_on="ON", payload_off="OFF",
             value_template="{{ 'ON' if value_json.vip else 'OFF' }}"),
     ]
